@@ -15,6 +15,7 @@ loopback and link-local targets are blocked to reduce SSRF abuse.
 
 from __future__ import annotations
 
+import argparse
 import ipaddress
 import os
 import re
@@ -213,12 +214,35 @@ class _SignalParser(HTMLParser):
         self.forms_with_csrf_hint = 0
         self.inline_scripts = 0
         self.mixed_content = 0
+        self.external_without_sri = 0
+        self.insecure_form_actions = 0
+        self.trackers = 0
+        self.source_maps = 0
+        self.generator = ""
+        self.external_domains = set()
+        self._base_host = ""
         self._in_form = False
         self._form_has_password = False
         self._form_has_csrf = False
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         data = {k.lower(): (v or "") for k, v in attrs}
+        if tag == "meta" and data.get("name", "").lower() == "generator":
+            self.generator = data.get("content", "")[:120]
+        if tag == "form" and data.get("action", "").lower().startswith("http://"):
+            self.insecure_form_actions += 1
+        resource = data.get("src") or data.get("href") or ""
+        if resource:
+            host = urlparse(resource).hostname
+            if host:
+                self.external_domains.add(host)
+            if tag in {"script", "link"} and resource.startswith(("http://", "https://", "//")) and not data.get("integrity"):
+                self.external_without_sri += 1
+            low = resource.lower()
+            if any(x in low for x in ("google-analytics", "googletagmanager", "facebook.net", "connect.facebook", "hotjar", "clarity.ms")):
+                self.trackers += 1
+            if low.split("?")[0].endswith(".js.map"):
+                self.source_maps += 1
         if tag == "form":
             self.forms += 1
             self._in_form = True
@@ -266,8 +290,88 @@ def html_signals(html: str, final_url: str) -> dict[str, Any]:
         "mixed_content_refs": parser.mixed_content,
         "possible_exposed_secret_patterns": secret_hits,  # count only, never values
         "password_form_over_http": parser.password_forms > 0 and final_url.lower().startswith("http://"),
+        "external_without_sri": parser.external_without_sri,
+        "insecure_form_actions": parser.insecure_form_actions,
+        "third_party_trackers": parser.trackers,
+        "source_map_refs": parser.source_maps,
+        "generator": parser.generator,
+        "external_domains": sorted(parser.external_domains)[:30],
+        "sensitive_comment_hints": len(re.findall(r"<!--[^>]*(?:todo|password|secret|staging|internal|api[_-]?key)[^>]*-->", html or "", re.I)),
+        "tech_fingerprint": detect_tech(html or "", parser.generator),
     }
 
+
+
+
+def detect_tech(html: str, generator: str = "") -> list[str]:
+    low = (html or "").lower(); found=[]
+    checks=[("WordPress",("wp-content","wp-includes","wordpress")),("Next.js",("__next_data__","/_next/")),("Laravel",("laravel","csrf-token")),("Shopify",("cdn.shopify.com","shopify")),("jQuery",("jquery",)),("Bootstrap",("bootstrap",))]
+    if generator: found.append(generator)
+    for name, needles in checks:
+        if any(n in low for n in needles) and name not in found: found.append(name)
+    return found[:8]
+
+def csp_analysis(csp: str | None) -> list[str]:
+    if not csp: return []
+    issues=[]
+    if "'unsafe-inline'" in csp: issues.append("CSP mein 'unsafe-inline' hai")
+    if "'unsafe-eval'" in csp: issues.append("CSP mein 'unsafe-eval' hai")
+    if re.search(r"(?:^|;)\s*(?:default-src|script-src)\s+[^;]*\*(?:\s|;|$)", csp): issues.append("CSP script/default source mein wildcard * hai")
+    if "object-src" not in csp: issues.append("CSP mein object-src missing hai")
+    if "base-uri" not in csp: issues.append("CSP mein base-uri missing hai")
+    return issues
+
+def smart_csp(result: dict[str, Any]) -> str:
+    domains=result.get("html_signals",{}).get("external_domains",[])
+    https_domains=" ".join("https://"+d for d in domains[:12])
+    extra=(" "+https_domains) if https_domains else ""
+    return f"default-src 'self'{extra}; script-src 'self'{extra}; style-src 'self' 'unsafe-inline'{extra}; img-src 'self' data:{extra}; font-src 'self' data:{extra}; connect-src 'self'{extra}; object-src 'none'; base-uri 'self'; frame-ancestors 'self'; form-action 'self'"
+
+def _doh(name: str, rtype: str) -> dict[str, Any]:
+    r=requests.get("https://cloudflare-dns.com/dns-query",params={"name":name,"type":rtype},headers={"accept":"application/dns-json"},timeout=8)
+    r.raise_for_status(); return r.json()
+
+def dns_email_audit(hostname: str) -> dict[str, Any]:
+    out={"spf":False,"dmarc":False,"dkim_common_selector":False,"dnssec_ad":False,"issues":[]}
+    try:
+        txt=_doh(hostname,"TXT"); answers=[a.get("data","") for a in txt.get("Answer",[])]
+        out["spf"]=any("v=spf1" in a.lower() for a in answers); out["dnssec_ad"]=bool(txt.get("AD"))
+        dmarc=_doh("_dmarc."+hostname,"TXT"); out["dmarc"]=any("v=dmarc1" in a.get("data","").lower() for a in dmarc.get("Answer",[]))
+        for selector in ("default","google","selector1","selector2"):
+            d=_doh(f"{selector}._domainkey.{hostname}","TXT")
+            if any("v=dkim1" in a.get("data","").lower() or "p=" in a.get("data","").lower() for a in d.get("Answer",[])):
+                out["dkim_common_selector"]=True; break
+    except Exception as exc:
+        out["error"]=type(exc).__name__; return out
+    if not out["spf"]: out["issues"].append("SPF record missing")
+    if not out["dmarc"]: out["issues"].append("DMARC record missing")
+    if not out["dkim_common_selector"]: out["issues"].append("Common DKIM selector nahi mila (custom selector ho sakta hai)")
+    if not out["dnssec_ad"]: out["issues"].append("DNSSEC validation signal nahi mila")
+    return out
+
+def wellknown_audit(final_url: str) -> dict[str, Any]:
+    parsed=urlparse(final_url); base=f"{parsed.scheme}://{parsed.netloc}"
+    out={"security_txt":False,"robots_sensitive_paths":[],"issues":[]}
+    for path,key in (("/.well-known/security.txt","security_txt"),("/robots.txt","robots")):
+        try:
+            data=fetch_public_url(base+path)
+            if key=="security_txt": out[key]=data.status_code==200 and "contact:" in data.html.lower()
+            elif data.status_code==200:
+                for line in data.html.splitlines():
+                    low=line.lower()
+                    if low.startswith("disallow:") and any(x in low for x in ("admin","backup","config","private",".env")):
+                        out["robots_sensitive_paths"].append(line.split(":",1)[1].strip()[:80])
+        except Exception:
+            pass
+    if not out["security_txt"]: out["issues"].append("/.well-known/security.txt missing ya Contact missing")
+    if out["robots_sensitive_paths"]: out["issues"].append("robots.txt sensitive paths reveal karta hai")
+    return out
+
+COMPLIANCE_RULES=[("Content-Security-Policy","OWASP A03 Injection / ASVS V14"),("Strict-Transport","OWASP A02 Cryptographic Failures"),("Cookie","OWASP A07 Auth Failures"),("secret","OWASP A02 / PCI-DSS Req. 3"),("HTTPS","OWASP A02 / PCI-DSS Req. 4"),("Server","OWASP A05 Security Misconfiguration"),("X-Frame","OWASP A05 Security Misconfiguration"),("CORS","OWASP A01 Broken Access Control"),("SPF","Email spoofing / DMARC policy"),("DMARC","Email spoofing / DMARC policy")]
+def add_compliance(issues):
+    for issue in issues:
+        issue["compliance"]=next((tag for needle,tag in COMPLIANCE_RULES if needle.lower() in issue["title"].lower()),"OWASP A05 Security Misconfiguration")
+    return issues
 
 
 def ssl_audit(url: str) -> dict[str, Any]:
@@ -338,7 +442,7 @@ def make_reports(result, report_text):
 # Scoring + rule-based report
 # ---------------------------------------------------------------------------
 
-def analyse(data: ScanData) -> dict[str, Any]:
+def analyse(data: ScanData, deep: bool = True) -> dict[str, Any]:
     headers_ci = {k.lower(): v for k, v in data.headers.items()}
     score = 100
     issues: list[dict[str, str]] = []
@@ -407,12 +511,39 @@ def analyse(data: ScanData) -> dict[str, Any]:
             "fix": "Sab scripts, images aur links HTTPS par le jao.",
         })
 
+
+    if headers_ci.get("x-powered-by"):
+        score -= 5; issues.append({"title":f"X-Powered-By show ho raha hai: {headers_ci['x-powered-by']}","risk":"Technology version attacker ko target choose karne mein madad deta hai.","fix":"X-Powered-By header hide karo."})
+    for msg in csp_analysis(headers_ci.get("content-security-policy")):
+        score -= 5; issues.append({"title":msg,"risk":"Kamzor CSP XSS protection ko bypass kar sakti hai.","fix":"Nonce/hash based strict CSP use karo; unsafe-inline/eval aur wildcard hatao."})
+    cors=headers_ci.get("access-control-allow-origin",""); creds=headers_ci.get("access-control-allow-credentials","").lower()
+    if cors.strip()=="*" and creds=="true":
+        score -= 15; issues.append({"title":"CORS wildcard + credentials","risk":"Doosri origins credentialed data access kar sakti hain.","fix":"Sirf trusted origins allowlist karo; wildcard ke saath credentials kabhi na do."})
+    elif cors.strip()=="*":
+        score -= 5; issues.append({"title":"CORS Access-Control-Allow-Origin: *","risk":"Har origin API response parh sakti hai.","fix":"Agar API public nahi to trusted origins allowlist karo."})
+    extra_checks=[("external_without_sri",5,"External script/style bina SRI","CDN compromise ho to malicious code chal sakta hai.","External script/link par integrity + crossorigin lagao."),("insecure_form_actions",10,"Form data HTTP par bhej raha hai","Form data plain text mein leak ho sakta hai.","Form action HTTPS karo."),("sensitive_comment_hints",5,"HTML comments mein sensitive hints","Internal notes/staging/secret hints leak ho sakte hain.","Production HTML comments saaf karo aur secrets rotate karo."),("source_map_refs",5,"JavaScript source map reference mila","Original frontend code asaan se parha ja sakta hai.","Production mein source maps public na rakho.")]
+    for key,penalty,title,risk,fix in extra_checks:
+        count=int(signals.get(key,0) or 0)
+        if count:
+            score-=penalty; issues.append({"title":f"{title}: {count}","risk":risk,"fix":fix})
+    dns_audit={}; wk_audit={}
+    if deep:
+        host=urlparse(data.final_url).hostname or ""
+        if host:
+            dns_audit=dns_email_audit(host)
+            for msg in dns_audit.get("issues",[]):
+                score-=3; issues.append({"title":f"DNS/Email: {msg}","risk":"Email spoofing/DNS trust risk barh sakta hai.","fix":"SPF, DKIM, DMARC aur DNSSEC sahi configure karo."})
+        wk_audit=wellknown_audit(data.final_url)
+        for msg in wk_audit.get("issues",[]):
+            score-=2; issues.append({"title":f"Well-known: {msg}","risk":"Security contact/sensitive path disclosure issue hai.","fix":"security.txt add karo; robots.txt mein sensitive paths mat likho, access control lagao."})
+
     tls = ssl_audit(data.final_url)
     for msg in tls.get("issues", []):
         score -= 10
         issues.append({"title": f"SSL/TLS: {msg}", "risk": "Certificate/TLS kamzori se connection trust aur privacy risk barhta hai.", "fix": "Valid certificate renew karo, TLS 1.2+ enable karo aur purane TLS band karo."})
     score = max(0, min(100, score))
     level = "🟢 Low Risk" if score >= 80 else "🟡 Medium Risk" if score >= 50 else "🔴 High Risk"
+    result_for_csp={"html_signals":signals}
     safe_headers = {
         k: v for k, v in data.headers.items()
         if k.lower() not in {"set-cookie", "authorization", "cookie"}
@@ -422,15 +553,18 @@ def analyse(data: ScanData) -> dict[str, Any]:
         "status_code": data.status_code,
         "score": score,
         "risk_level": level,
-        "issues": issues,
+        "issues": add_compliance(issues),
         "cookies": cookies,
         "html_signals": signals,
         "safe_headers": safe_headers,
         "ssl_tls": tls,
+        "dns_email": dns_audit,
+        "wellknown": wk_audit,
+        "smart_csp_suggestion": smart_csp(result_for_csp),
     }
 
 
-def rule_based_report(result: dict[str, Any]) -> str:
+def rule_based_report(result: dict[str, Any], language: str = "Roman Urdu") -> str:
     lines = [
         "🛡️ VulnGuard AI Report",
         f"Target: {result['target']}",
@@ -440,14 +574,12 @@ def rule_based_report(result: dict[str, Any]) -> str:
     ]
     if result["issues"]:
         for issue in result["issues"]:
-            lines += [f"❌ {issue['title']}", f"   Risk: {issue['risk']}", f"   Fix: {issue['fix']}", ""]
+            lines += [f"❌ {issue['title']}", f"   Risk: {issue['risk']}", f"   Fix: {issue['fix']}", f"   Compliance: {issue.get('compliance','')}", ""]
     else:
         lines += ["✅ Koi major header/cookie issue nahi mila.", ""]
     tls=result.get("ssl_tls",{})
-    lines += [f"🔐 SSL/TLS: {tls.get('tls_version','N/A')} | Expiry: {tls.get('certificate_expiry','N/A')} | Days: {tls.get('days_remaining','N/A')}", "", fix_snippets(result), ""]
-    lines += [
-        "=" * 35,
-        f"Security Score: {result['score']}/100",
+    lines += [f"🧭 Tech: {', '.join(result.get('html_signals',{}).get('tech_fingerprint',[])) or 'Unknown'}", f"📧 DNS/Email: SPF={result.get('dns_email',{}).get('spf')} DMARC={result.get('dns_email',{}).get('dmarc')} DKIM={result.get('dns_email',{}).get('dkim_common_selector')} DNSSEC={result.get('dns_email',{}).get('dnssec_ad')}", f"🧩 Smart CSP Suggestion:\n{result.get('smart_csp_suggestion','')}", "", f"🔐 SSL/TLS: {tls.get('tls_version','N/A')} | Expiry: {tls.get('certificate_expiry','N/A')} | Days: {tls.get('days_remaining','N/A')}", "", fix_snippets(result), ""]
+    lines += ["", compliance_summary(result), "", "=" * 35, f"Security Score: {result['score']}/100",
         f"Risk Level: {result['risk_level']}",
         f"Total Issues: {len(result['issues'])}",
     ]
@@ -470,7 +602,7 @@ def _secret(name: str) -> str | None:
         return None
 
 
-def _llm_prompt(result: dict[str, Any]) -> str:
+def _llm_prompt(result: dict[str, Any], language: str = "Roman Urdu") -> str:
     evidence = {
         "target": result["target"],
         "status_code": result["status_code"],
@@ -484,7 +616,7 @@ def _llm_prompt(result: dict[str, Any]) -> str:
     }
     return f"""
 Tum ek authorised defensive web-security analyst ho. Sirf neeche diye gaye
-evidence par Roman Urdu mein report likho. Koi exploit steps, password attack,
+evidence par {language} mein report likho. Koi exploit steps, password attack,
 ya unauthorised access ki hidayat mat do. Cookie values aur secrets evidence
 mein shamil nahi hain; un ka andaza mat lagao.
 
@@ -532,14 +664,24 @@ def _groq(prompt: str, api_key: str) -> str:
     return response.json()["choices"][0]["message"]["content"].strip()
 
 
-def llm_report(result: dict[str, Any]) -> str | None:
-    prompt = _llm_prompt(result)
+
+def _ollama(prompt: str, _key: str) -> str:
+    host=os.environ.get("OLLAMA_HOST","http://localhost:11434").rstrip("/")
+    model=os.environ.get("OLLAMA_MODEL","llama3.1")
+    r=requests.post(host+"/api/generate",json={"model":model,"prompt":prompt,"stream":False},timeout=60); r.raise_for_status()
+    return r.json().get("response","").strip()
+
+
+def llm_report(result: dict[str, Any], language: str = "Roman Urdu") -> str | None:
+    prompt = _llm_prompt(result, language)
     provider = os.environ.get("LLM_PROVIDER", "auto").lower()
     attempts = []
     if provider in {"auto", "gemini"}:
         attempts.append(("Gemini", _secret("GEMINI_API_KEY"), _gemini))
     if provider in {"auto", "groq"}:
         attempts.append(("Groq", _secret("GROQ_API_KEY"), _groq))
+    if provider in {"auto", "ollama"} and os.environ.get("OLLAMA_HOST"):
+        attempts.append(("Ollama", "local", _ollama))
 
     errors = []
     for name, key, caller in attempts:
@@ -560,47 +702,248 @@ def llm_report(result: dict[str, Any]) -> str | None:
 # Public scan function + Gradio UI
 # ---------------------------------------------------------------------------
 
-def scan(url: str) -> str:
+
+def scan(url: str, language: str = "Roman Urdu") -> str:
     try:
-        data = fetch_public_url(url)
-        result = analyse(data)
+        data = fetch_public_url(url); result = analyse(data)
     except Exception as exc:
         return f"Error: {exc}"
+    base = rule_based_report(result, language); ai = llm_report(result, language)
+    return base + "\n\n" + (ai or "ℹ️ Rule-based fallback: real AI ke liye Colab Secrets mein GEMINI_API_KEY ya GROQ_API_KEY add karo, ya OLLAMA_HOST set karo. Key code mein mat likho.")
 
-    base = rule_based_report(result)
-    ai = llm_report(result)
-    if ai and ai.startswith("🤖"):
-        return base + "\n\n" + ai
-    if ai:
-        return base + "\n\n" + ai
-    return (
-        base
-        + "\n\nℹ️ Rule-based fallback: real AI ke liye Colab Secrets mein "
-          "GEMINI_API_KEY ya GROQ_API_KEY add karo. Key code mein mat likho."
-    )
-
-
-def scan_with_files(url: str):
+def scan_with_files(url: str, language: str = "Roman Urdu", previous_score=None):
     try:
         data=fetch_public_url(url); result=analyse(data)
     except Exception as exc:
-        return f"Error: {exc}", None, None
-    base=rule_based_report(result); ai=llm_report(result)
-    text=base+"\n\n"+(ai or "ℹ️ Rule-based fallback: GEMINI_API_KEY ya GROQ_API_KEY add karo.")
+        return f"Error: {exc}", None, None, previous_score
+    base=rule_based_report(result, language); ai=llm_report(result, language)
+    text=base+"\n\n"+(ai or "ℹ️ Rule-based fallback: GEMINI_API_KEY/GROQ_API_KEY/OLLAMA_HOST add karo.")
+    if previous_score is not None:
+        diff=result["score"]-int(previous_score)
+        text+=f"\n\n📈 Before vs After: pehle {previous_score}/100, ab {result['score']}/100, farq {diff:+d}"
     json_path,pdf_path=make_reports(result,text)
-    return text,json_path,pdf_path
+    return text,json_path,pdf_path,result["score"]
+
+CODE_SECRET_PATTERNS={
+ "AWS access key":re.compile(r"\bAKIA[0-9A-Z]{16}\b"),"Google API key":re.compile(r"\bAIza[0-9A-Za-z_-]{20,}\b"),
+ "OpenAI-style key":re.compile(r"\bsk-[0-9A-Za-z_-]{20,}\b"),"Private key":re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----"),
+ "JWT":re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"),
+ "Hardcoded password":re.compile(r"(?i)(?:password|passwd|pwd)\s*[:=]\s*['\"][^'\"]{4,}['\"]"),
+ "Database URL with password":re.compile(r"(?i)(?:postgres|mysql|mongodb)://[^:\s]+:[^@\s]+@")}
+def scan_code(code: str) -> str:
+    code=code or ""; findings=[]
+    for name,pat in CODE_SECRET_PATTERNS.items():
+        count=len(pat.findall(code))
+        if count: findings.append(f"❌ {name}: {count} (value hidden) — rotate/revoke karke environment variable mein rakho.")
+    checks=[("Container root user",r"(?im)^USER\s+root\s*$","Dockerfile mein non-root USER use karo."),("Docker privileged",r"privileged\s*:\s*true","privileged mode hatao."),("Public S3/IAM wildcard",r'"Principal"\s*:\s*"\*"',"IAM/S3 policy ko least-privilege karo."),("TLS verify disabled",r"verify\s*=\s*False","TLS verification on rakho."),("Debug mode",r"(?i)debug\s*=\s*true","Production debug off karo.")]
+    for title,pat,fix in checks:
+        if re.search(pat,code): findings.append(f"⚠️ {title} — {fix}")
+    return "🛡️ Code/Config Audit\n"+"="*35+"\n"+("\n".join(findings) if findings else "✅ Koi known secret/config pattern nahi mila. Manual review phir bhi zaroori hai.")
+
+def parse_dependencies(text: str):
+    deps=[]
+    text=(text or "").strip()
+    try:
+        data=json.loads(text)
+        for section in ("dependencies","devDependencies"):
+            for name,ver in (data.get(section) or {}).items(): deps.append(("npm",name,str(ver).lstrip("^~>=< ")))
+        if deps: return deps
+    except Exception: pass
+    for line in text.splitlines():
+        line=line.strip()
+        m=re.match(r"^([A-Za-z0-9_.-]+)\s*==\s*([^\s;]+)",line)
+        if m: deps.append(("PyPI",m.group(1),m.group(2)))
+    return deps
+
+def scan_dependencies(text: str) -> str:
+    deps=parse_dependencies(text)
+    if not deps: return "Error: requirements.txt (name==version) ya package.json paste karo."
+    lines=["📦 Dependency Vulnerability Check (OSV.dev)","="*35]
+    for ecosystem,name,version in deps[:50]:
+        try:
+            r=requests.post("https://api.osv.dev/v1/query",json={"package":{"name":name,"ecosystem":ecosystem},"version":version},timeout=15); r.raise_for_status()
+            vulns=r.json().get("vulns",[])
+            if vulns: lines.append(f"❌ {name} {version}: {len(vulns)} known vulnerabilities — {', '.join(v.get('id','') for v in vulns[:5])}. Update karo.")
+            else: lines.append(f"✅ {name} {version}: OSV mein known vulnerability nahi mili.")
+        except Exception as exc: lines.append(f"⚠️ {name} {version}: check fail ({type(exc).__name__})")
+    return "\n".join(lines)
+
+def batch_scan(urls_text: str, language: str = "Roman Urdu") -> str:
+    urls=[u.strip() for u in re.split(r"[\n,]+",urls_text or "") if u.strip()][:5]
+    if not urls: return "Error: kam az kam ek URL likho."
+    rows=["📊 Batch Scan Dashboard","="*35]
+    for url in urls:
+        try:
+            result=analyse(fetch_public_url(url)); rows.append(f"{result['risk_level']} {result['score']}/100 — {result['target']} — issues {len(result['issues'])}")
+        except Exception as exc: rows.append(f"⚠️ {url}: {exc}")
+    return "\n".join(rows)
+
+def fix_assistant(stack: str, question: str, language: str = "Roman Urdu") -> str:
+    prompt=f"Tum defensive security fix assistant ho. User ka stack {stack} hai. {language} mein exact step-by-step secure fix do. Exploit steps mat do. Sawal: {question}"
+    fake={"target":"fix-assistant","status_code":0,"score":0,"safe_headers":{},"cookies":[],"html_signals":{},"issues":[],"ssl_tls":{}}
+    # Reuse providers directly through llm_report is not suitable; simple env-key calls:
+    key=_secret("GEMINI_API_KEY")
+    if key:
+        try: return "🤖 Fix Assistant (Gemini)\n"+_gemini(prompt,key)
+        except Exception: pass
+    key=_secret("GROQ_API_KEY")
+    if key:
+        try: return "🤖 Fix Assistant (Groq)\n"+_groq(prompt,key)
+        except Exception: pass
+    return f"ℹ️ AI key nahi hai. {stack} ke liye pehle scan report ke Nginx/Apache/Cloudflare snippets use karo, phir dobara scan karke Before vs After score check karo."
+
+
+# --- Advanced: GraphQL / SBOM / Simulator / Compliance / Incident / Multi-agent ---
+def graphql_audit(endpoint: str) -> str:
+    """Authorised GraphQL endpoint par sirf introspection posture check."""
+    try:
+        url=normalise_url(endpoint); assert_public_host(urlparse(url).hostname or "")
+        r=requests.post(url,json={"query":"query { __schema { queryType { name } } }"},timeout=12,headers={"User-Agent":USER_AGENT})
+    except Exception as exc:
+        return f"Error: {exc}"
+    lines=["🧬 GraphQL Security Audit","="*35,f"Endpoint: {url}",f"Status: {r.status_code}"]
+    body=r.text[:5000].lower()
+    if "__schema" in body or "querytype" in body:
+        lines.append("❌ Introspection enabled lagta hai — production mein disable ya authenticated-only karo.")
+    elif r.status_code in {400,401,403}:
+        lines.append("✅ Introspection blocked/auth-required lagta hai.")
+    else:
+        lines.append("ℹ️ Introspection clear confirm nahi hua; manually authorised review karo.")
+    headers={k.lower():v for k,v in r.headers.items()}
+    if headers.get("access-control-allow-origin")=="*":
+        lines.append("⚠️ CORS wildcard hai — trusted origins allowlist karo.")
+    lines += ["Checklist: depth/complexity limit, query timeout, rate limit, auth har resolver par, batching limit, error messages mein stack trace hide karo."]
+    return "\n".join(lines)
+
+def generate_sbom(text: str):
+    deps=parse_dependencies(text)
+    if not deps: return "Error: requirements.txt ya package.json paste karo.", None
+    components=[]
+    for ecosystem,name,version in deps:
+        purl_type="pypi" if ecosystem=="PyPI" else "npm"
+        components.append({"type":"library","name":name,"version":version,"purl":f"pkg:{purl_type}/{name}@{version}","properties":[{"name":"vulnguard:ecosystem","value":ecosystem}]})
+    sbom={"bomFormat":"CycloneDX","specVersion":"1.5","version":1,"metadata":{"tools":[{"vendor":"VulnGuard AI","name":"VulnGuard AI","version":"2.0"}],"timestamp":datetime.now(timezone.utc).isoformat()},"components":components}
+    path="/tmp/vulnguard-sbom.cdx.json"; pathlib.Path(path).write_text(json.dumps(sbom,indent=2),encoding="utf-8")
+    return f"✅ CycloneDX SBOM tayyar: {len(components)} components", path
+
+def csp_simulator(csp: str, test_url: str, resource_type: str = "script") -> str:
+    directives={}
+    for part in (csp or "").split(";"):
+        bits=part.strip().split()
+        if bits: directives[bits[0].lower()]=bits[1:]
+    directive={"script":"script-src","style":"style-src","image":"img-src","font":"font-src","connect":"connect-src","frame":"frame-src"}.get(resource_type,"default-src")
+    sources=directives.get(directive,directives.get("default-src",[]))
+    if not sources: return f"⚠️ {directive}/default-src missing — browser default allow kar sakta hai. Strict CSP lagao."
+    host=urlparse(test_url if "://" in test_url else "https://"+test_url).hostname or ""
+    allowed=False; reason=""
+    for src in sources:
+        clean=src.strip("'").lower()
+        if clean=="none": reason="'none'"; continue
+        if clean=="*": allowed=True; reason="wildcard *"; break
+        if clean=="self": reason="'self' (same-origin only; simulator ko site origin nahi diya gaya)"; continue
+        if clean in {"https:","http:"} and test_url.lower().startswith(clean+"//"): allowed=True; reason=src; break
+        src_host=urlparse(src if "://" in src else "https://"+src).hostname or clean.replace("*.", "")
+        if host==src_host or (src.startswith("*.") and host.endswith("."+src_host)) or host.endswith("."+src_host):
+            allowed=True; reason=src; break
+    return (f"{'✅ ALLOW' if allowed else '⛔ BLOCK'} — {resource_type} {test_url}\nDirective: {directive}: {' '.join(sources)}\nReason: {reason or 'koi matching source nahi'}")
+
+def compliance_summary(result: dict[str, Any]) -> str:
+    counts={}
+    for issue in result.get("issues",[]):
+        tag=issue.get("compliance","OWASP A05")
+        counts[tag]=counts.get(tag,0)+1
+    lines=["📋 Compliance Mapping Summary","="*35]
+    if not counts: lines.append("✅ Koi mapped finding nahi.")
+    for tag,count in sorted(counts.items()): lines.append(f"- {tag}: {count} finding(s)")
+    lines.append("Frameworks: OWASP Top 10/ASVS, PCI-DSS, ISO 27001 Annex A (indicative mapping, formal audit nahi).")
+    return "\n".join(lines)
+
+def incident_playbook(scenario: str, details: str = "") -> str:
+    steps={
+     "Exposed secret/API key":["Secret foran revoke/rotate karo","Git history/logs se exposure scope check karo","Us key ke usage logs audit karo","Naya secret environment variable/secret manager mein rakho","Dobara scan + team ko inform karo"],
+     "Website defaced/compromised":["Site ko maintenance mode mein lo / snapshot lo","Admin passwords + sessions reset karo","Recent files/users/plugins audit karo","Clean backup se restore ya patched version deploy karo","WAF/headers/updates verify karke reopen karo"],
+     "Suspicious login":["Account sessions revoke + password reset","MFA enable karo","Login IP/time logs review karo","API keys/tokens rotate karo","Affected data scope document karo"],
+     "Vulnerable dependency":["OSV/CVE severity confirm karo","Patched version update + tests chalao","SBOM regenerate karo","Deploy ke baad dobara dependency scan karo"],
+    }
+    chosen=steps.get(scenario,steps["Exposed secret/API key"])
+    return "🚨 Incident Response Playbook\n"+"="*35+f"\nScenario: {scenario}\nDetails: {details or '—'}\n\n"+"\n".join(f"{i}. {step}" for i,step in enumerate(chosen,1))+"\n\nEvidence preserve karo, panic delete mat karo; legal/customer notification zaroorat ho to qualified advisor se confirm karo."
+
+def multi_agent_report(url: str, language: str = "Roman Urdu") -> str:
+    try:
+        data=fetch_public_url(url); result=analyse(data)
+    except Exception as exc: return f"Error: {exc}"
+    collector=f"Agent 1 Collector: {result['target']} status {result['status_code']}, score {result['score']}/100, tech {', '.join(result['html_signals'].get('tech_fingerprint',[])) or 'unknown'}"
+    auditor="Agent 2 Auditor:\n"+"\n".join(f"- {i['title']} [{i.get('compliance','')}]" for i in result['issues'][:12]) if result['issues'] else "Agent 2 Auditor: major issue nahi mila."
+    remediation="Agent 3 Remediation:\n"+fix_snippets(result)+"\n\nSmart CSP:\n"+result.get('smart_csp_suggestion','')
+    ai=llm_report(result,language)
+    return "\n\n".join(["🤖 Multi-Agent AI Report",collector,auditor,remediation,compliance_summary(result),ai or "ℹ️ LLM key nahi; deterministic agents ne report banayi."])
+
 
 def launch() -> None:
     import gradio as gr
+    with gr.Blocks(title="VulnGuard AI") as demo:
+        gr.Markdown("# 🛡️ VulnGuard AI\nAuthorised defensive security auditing suite")
+        previous=gr.State(None)
+        with gr.Tab("URL Scan"):
+            url=gr.Textbox(label="Website URL",placeholder="example.com"); lang=gr.Dropdown(["Roman Urdu","English"],value="Roman Urdu",label="Report Language")
+            btn=gr.Button("Scan"); report=gr.Textbox(label="AI Report",lines=28); jf=gr.File(label="Download JSON"); pf=gr.File(label="Download PDF")
+            btn.click(scan_with_files,inputs=[url,lang,previous],outputs=[report,jf,pf,previous])
+        with gr.Tab("Batch Scan"):
+            urls=gr.Textbox(label="URLs (max 5, ek line mein ek)",lines=6); blang=gr.Dropdown(["Roman Urdu","English"],value="Roman Urdu",label="Language"); bout=gr.Textbox(label="Dashboard",lines=12)
+            gr.Button("Batch Scan").click(batch_scan,inputs=[urls,blang],outputs=bout)
+        with gr.Tab("Code / Config Audit"):
+            code=gr.Textbox(label="Code, .env, Dockerfile, Nginx/IAM config paste karo (secrets report mein show nahi honge)",lines=14); cout=gr.Textbox(label="Audit",lines=12)
+            gr.Button("Audit Code").click(scan_code,inputs=code,outputs=cout)
+        with gr.Tab("Dependency Check"):
+            deps=gr.Textbox(label="requirements.txt ya package.json",lines=12); dout=gr.Textbox(label="OSV Result",lines=12)
+            gr.Button("Check Dependencies").click(scan_dependencies,inputs=deps,outputs=dout)
+        with gr.Tab("Fix Assistant"):
+            stack=gr.Dropdown(["WordPress","Next.js","Laravel","Nginx","Apache","Cloudflare","Node.js","Vercel"],value="Nginx",label="Tech Stack")
+            q=gr.Textbox(label="Sawal",placeholder="CSP header exact kaise lagaoon?"); flang=gr.Dropdown(["Roman Urdu","English"],value="Roman Urdu",label="Language"); fout=gr.Textbox(label="Fix",lines=14)
+            gr.Button("Ask").click(fix_assistant,inputs=[stack,q,flang],outputs=fout)
+        with gr.Tab("GraphQL Audit"):
+            gql=gr.Textbox(label="Authorised GraphQL Endpoint",placeholder="https://example.com/graphql"); gout=gr.Textbox(label="GraphQL Result",lines=12)
+            gr.Button("Audit GraphQL").click(graphql_audit,inputs=gql,outputs=gout)
+        with gr.Tab("SBOM"):
+            sbom_in=gr.Textbox(label="requirements.txt ya package.json",lines=10); sbom_out=gr.Textbox(label="SBOM Status",lines=4); sbom_file=gr.File(label="Download CycloneDX SBOM")
+            gr.Button("Generate SBOM").click(generate_sbom,inputs=sbom_in,outputs=[sbom_out,sbom_file])
+        with gr.Tab("CSP Simulator"):
+            csp=gr.Textbox(label="Content-Security-Policy",lines=4); test_url=gr.Textbox(label="Test Resource URL",placeholder="https://cdn.example.com/app.js")
+            rtype=gr.Dropdown(["script","style","image","font","connect","frame"],value="script",label="Resource Type"); sim_out=gr.Textbox(label="Simulation",lines=8)
+            gr.Button("Simulate").click(csp_simulator,inputs=[csp,test_url,rtype],outputs=sim_out)
+        with gr.Tab("Compliance + Incident"):
+            comp_url=gr.Textbox(label="Compliance Scan URL",placeholder="example.com"); comp_out=gr.Textbox(label="Compliance",lines=12)
+            gr.Button("Compliance Summary").click(lambda u: compliance_summary(analyse(fetch_public_url(u))),inputs=comp_url,outputs=comp_out)
+            scenario=gr.Dropdown(["Exposed secret/API key","Website defaced/compromised","Suspicious login","Vulnerable dependency"],value="Exposed secret/API key",label="Incident Scenario")
+            details=gr.Textbox(label="Details (secret value mat likho)",lines=3); inc_out=gr.Textbox(label="Playbook",lines=14)
+            gr.Button("Generate Playbook").click(incident_playbook,inputs=[scenario,details],outputs=inc_out)
+        with gr.Tab("Multi-Agent AI"):
+            ma_url=gr.Textbox(label="Website URL",placeholder="example.com"); ma_lang=gr.Dropdown(["Roman Urdu","English"],value="Roman Urdu",label="Language"); ma_out=gr.Textbox(label="Multi-Agent Report",lines=24)
+            gr.Button("Run Agents").click(multi_agent_report,inputs=[ma_url,ma_lang],outputs=ma_out)
+    demo.launch(share=True)
 
-    gr.Interface(
-        fn=scan_with_files,
-        inputs=gr.Textbox(label="Website URL", placeholder="example.com"),
-        outputs=[gr.Textbox(label="AI Report", lines=28), gr.File(label="Download JSON Report"), gr.File(label="Download PDF Report")],
-        title="🛡️ VulnGuard AI",
-        description="Authorised website ka URL likho. Real AI ke liye Colab Secrets mein GEMINI_API_KEY ya GROQ_API_KEY add karo.",
-    ).launch(share=True)
-
+def main() -> None:
+    parser=argparse.ArgumentParser(description="VulnGuard AI defensive scanner")
+    parser.add_argument("--url"); parser.add_argument("--batch",help="comma-separated URLs, max 5")
+    parser.add_argument("--code-file"); parser.add_argument("--deps-file")
+    parser.add_argument("--language",choices=["Roman Urdu","English"],default="Roman Urdu")
+    parser.add_argument("--json",action="store_true",help="URL scan ka JSON output")
+    parser.add_argument("--graphql"); parser.add_argument("--sbom-file"); parser.add_argument("--multi-agent")
+    parser.add_argument("--csp"); parser.add_argument("--simulate-url"); parser.add_argument("--incident")
+    args=parser.parse_args()
+    if args.url:
+        if args.json:
+            print(json.dumps(analyse(fetch_public_url(args.url)),indent=2,ensure_ascii=False))
+        else: print(scan(args.url,args.language))
+    elif args.graphql: print(graphql_audit(args.graphql))
+    elif args.multi_agent: print(multi_agent_report(args.multi_agent,args.language))
+    elif args.sbom_file: print(generate_sbom(pathlib.Path(args.sbom_file).read_text(errors="ignore"))[0])
+    elif args.csp and args.simulate_url: print(csp_simulator(args.csp,args.simulate_url))
+    elif args.incident: print(incident_playbook(args.incident))
+    elif args.batch: print(batch_scan(args.batch.replace(",", "\n"),args.language))
+    elif args.code_file: print(scan_code(pathlib.Path(args.code_file).read_text(errors="ignore")))
+    elif args.deps_file: print(scan_dependencies(pathlib.Path(args.deps_file).read_text(errors="ignore")))
+    else: launch()
 
 if __name__ == "__main__":
-    launch()
+    main()
