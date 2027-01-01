@@ -19,6 +19,11 @@ import ipaddress
 import os
 import re
 import socket
+import ssl
+import json
+import tempfile
+import pathlib
+from datetime import datetime, timezone
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
 from typing import Any
@@ -264,6 +269,71 @@ def html_signals(html: str, final_url: str) -> dict[str, Any]:
     }
 
 
+
+def ssl_audit(url: str) -> dict[str, Any]:
+    parsed=urlparse(url)
+    if parsed.scheme!="https" or not parsed.hostname:
+        return {"enabled":False,"issues":["HTTPS nahi hai"]}
+    host=parsed.hostname; port=parsed.port or 443
+    try:
+        assert_public_host(host)
+    except Exception as exc:
+        return {"enabled":True,"valid":False,"issues":[str(exc)]}
+    ctx=ssl.create_default_context()
+    try:
+        with socket.create_connection((host,port),timeout=10) as sock:
+            with ctx.wrap_socket(sock,server_hostname=host) as tls:
+                cert=tls.getpeercert(); version=tls.version(); cipher=tls.cipher()
+    except Exception as exc:
+        return {"enabled":True,"valid":False,"issues":[f"TLS connection/certificate error: {type(exc).__name__}"]}
+    expiry=None; days=None
+    try:
+        expiry_dt=datetime.strptime(cert.get("notAfter",""),"%b %d %H:%M:%S %Y %Z").replace(tzinfo=timezone.utc)
+        expiry=expiry_dt.isoformat(); days=(expiry_dt-datetime.now(timezone.utc)).days
+    except Exception: pass
+    issues=[]
+    if version in {"TLSv1","TLSv1.1","SSLv3"}: issues.append(f"Purana TLS version: {version}")
+    if days is not None and days<0: issues.append("SSL certificate expire ho chuka hai")
+    elif days is not None and days<30: issues.append(f"SSL certificate {days} din mein expire hoga")
+    return {"enabled":True,"valid":not issues,"tls_version":version,"cipher":cipher[0] if cipher else None,"certificate_expiry":expiry,"days_remaining":days,"issuer":dict(x[0] for x in cert.get("issuer",[])),"issues":issues}
+
+def fix_snippets(result):
+    missing=[i["title"].replace(" MISSING","") for i in result["issues"] if i["title"].endswith(" MISSING")]
+    vals={"Strict-Transport-Security":"max-age=31536000; includeSubDomains","Content-Security-Policy":"default-src 'self'; frame-ancestors 'self'","X-Frame-Options":"DENY","X-Content-Type-Options":"nosniff","Referrer-Policy":"strict-origin-when-cross-origin","Permissions-Policy":"camera=(), microphone=(), geolocation=()"}
+    if not missing: return "✅ Missing headers nahi, snippet zaroorat nahi."
+    nginx="\n".join(f'add_header {h} "{vals.get(h,"")}" always;' for h in missing)
+    apache="\n".join(f'Header always set {h} "{vals.get(h,"")}"' for h in missing)
+    cf="\n".join(f'{h}: {vals.get(h,"")}' for h in missing)
+    return f"🔧 Server Fix Snippets\n\nNginx:\n{nginx}\n\nApache (.htaccess/httpd.conf):\n{apache}\n\nCloudflare Transform Rules > Modify Response Header:\n{cf}"
+
+def make_reports(result, report_text):
+    stamp=datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    json_path=f"/tmp/vulnguard-{stamp}.json"; pdf_path=f"/tmp/vulnguard-{stamp}.pdf"
+    pathlib.Path(json_path).write_text(json.dumps(result,indent=2,ensure_ascii=False),encoding="utf-8")
+    # dependency-free simple PDF (ASCII-safe lines)
+    lines=[]
+    for raw in report_text.splitlines():
+        clean=raw.encode("ascii","ignore").decode()[:110]
+        lines.append(clean)
+    pages=[lines[i:i+45] for i in range(0,max(len(lines),1),45)]
+    objects=[]; page_ids=[]
+    # objects: 1 catalog,2 pages,3 font, then page/content pairs
+    next_id=4
+    for page in pages:
+        content="BT /F1 10 Tf 40 800 Td 14 TL "+" ".join(f"({l.replace(chr(92),'').replace('(','').replace(')','')}) Tj T*" for l in page)+" ET"
+        objects.append((next_id,f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 3 0 R >> >> /Contents {next_id+1} 0 R >>")); page_ids.append(next_id); next_id+=1
+        objects.append((next_id,f"<< /Length {len(content)} >>\nstream\n{content}\nendstream")); next_id+=1
+    all_objs=[(1,"<< /Type /Catalog /Pages 2 0 R >>"),(2,f"<< /Type /Pages /Kids [{' '.join(str(i)+' 0 R' for i in page_ids)}] /Count {len(page_ids)} >>"),(3,"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")]+objects
+    out=b"%PDF-1.4\n"; offsets={}
+    for oid,body in sorted(all_objs):
+        offsets[oid]=len(out); out+=f"{oid} 0 obj\n{body}\nendobj\n".encode()
+    xref=len(out); maxid=max(offsets)
+    out+=f"xref\n0 {maxid+1}\n0000000000 65535 f \n".encode()
+    for i in range(1,maxid+1): out+=f"{offsets[i]:010d} 00000 n \n".encode()
+    out+=f"trailer\n<< /Size {maxid+1} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF".encode()
+    pathlib.Path(pdf_path).write_bytes(out)
+    return json_path,pdf_path
+
 # ---------------------------------------------------------------------------
 # Scoring + rule-based report
 # ---------------------------------------------------------------------------
@@ -337,6 +407,10 @@ def analyse(data: ScanData) -> dict[str, Any]:
             "fix": "Sab scripts, images aur links HTTPS par le jao.",
         })
 
+    tls = ssl_audit(data.final_url)
+    for msg in tls.get("issues", []):
+        score -= 10
+        issues.append({"title": f"SSL/TLS: {msg}", "risk": "Certificate/TLS kamzori se connection trust aur privacy risk barhta hai.", "fix": "Valid certificate renew karo, TLS 1.2+ enable karo aur purane TLS band karo."})
     score = max(0, min(100, score))
     level = "🟢 Low Risk" if score >= 80 else "🟡 Medium Risk" if score >= 50 else "🔴 High Risk"
     safe_headers = {
@@ -352,6 +426,7 @@ def analyse(data: ScanData) -> dict[str, Any]:
         "cookies": cookies,
         "html_signals": signals,
         "safe_headers": safe_headers,
+        "ssl_tls": tls,
     }
 
 
@@ -368,6 +443,8 @@ def rule_based_report(result: dict[str, Any]) -> str:
             lines += [f"❌ {issue['title']}", f"   Risk: {issue['risk']}", f"   Fix: {issue['fix']}", ""]
     else:
         lines += ["✅ Koi major header/cookie issue nahi mila.", ""]
+    tls=result.get("ssl_tls",{})
+    lines += [f"🔐 SSL/TLS: {tls.get('tls_version','N/A')} | Expiry: {tls.get('certificate_expiry','N/A')} | Days: {tls.get('days_remaining','N/A')}", "", fix_snippets(result), ""]
     lines += [
         "=" * 35,
         f"Security Score: {result['score']}/100",
@@ -402,6 +479,8 @@ def _llm_prompt(result: dict[str, Any]) -> str:
         "cookies_metadata_only": result["cookies"],
         "html_signals": result["html_signals"],
         "detected_issues": result["issues"],
+        "ssl_tls": result.get("ssl_tls"),
+        "deterministic_fix_snippets": fix_snippets(result),
     }
     return f"""
 Tum ek authorised defensive web-security analyst ho. Sirf neeche diye gaye
@@ -412,8 +491,7 @@ mein shamil nahi hain; un ka andaza mat lagao.
 Report format:
 1. Short summary (2 lines)
 2. Har issue: khatra kyun hai + exact fix
-3. Agar Server header se Nginx/Apache ka ishara mile to usi ke mutabiq
-   chhota config snippet; warna dono ke generic header examples
+3. Nginx, Apache aur Cloudflare teeno ke copy-paste fix snippets do
 4. Priority order: pehle kya fix karein
 5. Aakhri line: Security Score aur Risk Level dobara likho
 
@@ -502,13 +580,23 @@ def scan(url: str) -> str:
     )
 
 
+def scan_with_files(url: str):
+    try:
+        data=fetch_public_url(url); result=analyse(data)
+    except Exception as exc:
+        return f"Error: {exc}", None, None
+    base=rule_based_report(result); ai=llm_report(result)
+    text=base+"\n\n"+(ai or "ℹ️ Rule-based fallback: GEMINI_API_KEY ya GROQ_API_KEY add karo.")
+    json_path,pdf_path=make_reports(result,text)
+    return text,json_path,pdf_path
+
 def launch() -> None:
     import gradio as gr
 
     gr.Interface(
-        fn=scan,
+        fn=scan_with_files,
         inputs=gr.Textbox(label="Website URL", placeholder="example.com"),
-        outputs=gr.Textbox(label="AI Report", lines=28),
+        outputs=[gr.Textbox(label="AI Report", lines=28), gr.File(label="Download JSON Report"), gr.File(label="Download PDF Report")],
         title="🛡️ VulnGuard AI",
         description="Authorised website ka URL likho. Real AI ke liye Colab Secrets mein GEMINI_API_KEY ya GROQ_API_KEY add karo.",
     ).launch(share=True)
