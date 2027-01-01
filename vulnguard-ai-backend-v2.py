@@ -879,6 +879,178 @@ def multi_agent_report(url: str, language: str = "Roman Urdu") -> str:
     return "\n\n".join(["🤖 Multi-Agent AI Report",collector,auditor,remediation,compliance_summary(result),ai or "ℹ️ LLM key nahi; deterministic agents ne report banayi."])
 
 
+# --- JWT / OAuth / WAF / White-label / Gamified (v3 additions) ---
+import base64 as _b64, html as _html, time as _time
+def _b64url_decode(seg):
+    seg += "=" * (-len(seg) % 4)
+    return _b64.urlsafe_b64decode(seg.encode())
+def jwt_analyzer(token: str) -> str:
+    token=(token or "").strip()
+    parts=token.split(".")
+    if len(parts)!=3: return "Error: JWT format galat hai (header.payload.signature chahiye)."
+    try:
+        header=json.loads(_b64url_decode(parts[0])); payload=json.loads(_b64url_decode(parts[1]))
+    except Exception as e: return f"Error: JWT decode nahi hua: {e}"
+    findings=[]; score=100
+    alg=str(header.get("alg","")).lower()
+    if alg in ("none",""): findings.append("CRITICAL: alg=none — signature bypass risk!"); score-=50
+    elif alg.startswith("hs"): findings.append(f"WARNING: {header.get('alg')} symmetric hai — secret strong (>=32 chars random) aur server-side hi rakho; RS256/ES256 behtar."); score-=10
+    if header.get("kid") and (".." in str(header["kid"]) or "/" in str(header["kid"])): findings.append("WARNING: kid mein path characters — kid injection check karo."); score-=15
+    now=int(_time.time()); exp=payload.get("exp"); iat=payload.get("iat")
+    if not exp: findings.append("HIGH: exp missing — token kabhi expire nahi hoga."); score-=25
+    else:
+        life=(exp-(iat or now))/3600
+        if exp<now: findings.append("INFO: token expire ho chuka hai.")
+        if life>24: findings.append(f"HIGH: token lifetime {life:.0f} hours — access token <=1h, refresh rotation use karo."); score-=20
+        elif life>1: findings.append(f"MEDIUM: token lifetime {life:.1f} hours — short rakho."); score-=8
+    for f in ("password","secret","ssn","card"):
+        if f in payload: findings.append(f"HIGH: payload mein sensitive field '{f}' hai — JWT payload readable hota hai!"); score-=20
+    if not payload.get("iss"): findings.append("LOW: iss (issuer) missing."); score-=5
+    if not payload.get("aud"): findings.append("LOW: aud (audience) missing."); score-=5
+    safe_payload={k:("***" if k in ("password","secret","ssn","card") else v) for k,v in payload.items()}
+    return ("🔐 JWT Analyzer (signature verify nahi hota — sirf posture check)\n"+"="*35+
+      f"\nHeader: {json.dumps(header)}\nPayload: {json.dumps(safe_payload,default=str)}\nScore: {max(score,0)}/100\n\n"+
+      ("\n".join("- "+f for f in findings) if findings else "✅ Koi major issue nahi mila.")+
+      "\n\nFix: short expiry, strong alg (RS256/ES256), iss/aud validate karo, sensitive data payload mein mat rakho.")
+def oauth_reviewer(config_text: str) -> str:
+    t=(config_text or "").lower(); findings=[]; score=100
+    if "redirect" in t and ("*" in t.split("redirect",1)[1][:120]): findings.append("CRITICAL: wildcard redirect URI — open redirect / code theft risk."); score-=40
+    if "http://" in t and "localhost" not in t: findings.append("HIGH: http:// redirect/callback — HTTPS lazmi."); score-=25
+    if "implicit" in t or "response_type=token" in t: findings.append("HIGH: implicit flow purana hai — Authorization Code + PKCE use karo."); score-=20
+    if "pkce" not in t and "code_challenge" not in t: findings.append("MEDIUM: PKCE ka zikr nahi — public clients ke liye lazmi."); score-=10
+    for sc in ("admin","write","delete","*"):
+        if f"scope" in t and sc in t.split("scope",1)[1][:80]: findings.append(f"MEDIUM: broad scope '{sc}' — least privilege rakho."); score-=8; break
+    if "state" not in t: findings.append("MEDIUM: state parameter ka zikr nahi — CSRF protection."); score-=10
+    return ("🪪 OAuth/SSO Config Review\n"+"="*35+f"\nScore: {max(score,0)}/100\n\n"+
+      ("\n".join("- "+f for f in findings) if findings else "✅ Koi major issue nahi mila.")+
+      "\n\nBest: exact redirect URIs, Code+PKCE, state+nonce, short scopes, HTTPS only.")
+def waf_generator(findings_text: str, platform: str = "Cloudflare") -> str:
+    t=(findings_text or "").lower(); rules=[]
+    checks=[("x-frame-options","clickjacking"),("content-security-policy","xss"),("strict-transport","downgrade"),("server","info disclosure"),("sql","sqli"),("script","xss")]
+    if "x-frame" in t or "clickjack" in t: rules.append(("Clickjacking shield","http.response.headers[\"x-frame-options\"] eq \"\"","ModSecurity: SecRule RESPONSE_HEADERS:X-Frame-Options \"^$\" \"id:1001,phase:3,deny,status:403,msg:'Missing X-Frame-Options'\""))
+    if "content-security" in t or "xss" in t: rules.append(("XSS pattern block","(http.request.uri.query contains \"<script\" or http.request.body contains \"<script\")","ModSecurity: SecRule ARGS \"<script\" \"id:1002,phase:2,deny,status:403,msg:'XSS attempt'\""))
+    if "sql" in t: rules.append(("SQLi pattern block","(lower(http.request.uri.query) contains \"union select\" or lower(http.request.uri.query) contains \"or 1=1\")","ModSecurity: SecRule ARGS \"(?i)union\\s+select|or\\s+1=1\" \"id:1003,phase:2,deny,status:403,msg:'SQLi attempt'\""))
+    if "server" in t or "disclosure" in t: rules.append(("Hide Server header","true (Transform Rule: remove response header Server)","Nginx: server_tokens off;  Apache: ServerTokens Prod"))
+    if "strict-transport" in t or "hsts" in t: rules.append(("Force HTTPS/HSTS","not ssl","Cloudflare: Always Use HTTPS + HSTS on (max-age 31536000)"))
+    if not rules: rules.append(("Rate limit login","http.request.uri.path contains \"/login\"","Cloudflare Rate Limiting: 10 req/min per IP on /login"))
+    out=[f"🧱 WAF Rule Generator ({platform}) — virtual patching, code fix ka substitute nahi","="*35]
+    for name,cf,mod in rules:
+        out.append(f"\n[{name}]")
+        if platform=="Cloudflare": out.append(f"Cloudflare expression:\n{cf}")
+        elif platform=="AWS WAF": out.append(f"AWS WAF: managed rule group + custom statement based on:\n{cf}")
+        else: out.append(mod)
+    out.append("\n⚠️ Pehle Log/Challenge mode mein test karo, phir Block lagao taake legit users na ruken.")
+    return "\n".join(out)
+def white_label_report(url, company="Your Company", brand_color="#0b5cad", language="Roman Urdu", logo_path=None):
+    try:
+        data=fetch_public_url(url); result=analyse(data)
+    except Exception as e: return f"Error: {e}",None,None
+    body=scan(url,language)
+    logo_html=""
+    if logo_path:
+        try:
+            raw=pathlib.Path(logo_path).read_bytes(); ext=pathlib.Path(logo_path).suffix.lower().strip(".") or "png"
+            logo_html=f'<img src="data:image/{ext};base64,{_b64.b64encode(raw).decode()}" style="max-height:64px">'
+        except Exception: logo_html=""
+    color=brand_color if re.fullmatch(r"#[0-9a-fA-F]{6}",brand_color or "") else "#0b5cad"
+    html_doc=f"""<!doctype html><html><head><meta charset='utf-8'><title>{_html.escape(company)} Security Report</title></head>
+<body style='font-family:Arial,sans-serif;margin:40px;color:#222'><div style='border-top:8px solid {color};padding-top:16px'>{logo_html}
+<h1 style='color:{color}'>{_html.escape(company)}</h1><h2>Website Security Audit — {_html.escape(result['target'])}</h2>
+<p><b>Security Score: {result['score']}/100</b> · Issues: {len(result['issues'])} · Generated by VulnGuard AI</p>
+<pre style='white-space:pre-wrap;background:#f6f8fa;padding:16px;border-radius:8px'>{_html.escape(body)}</pre>
+<p style='color:#666'>Confidential — authorised defensive audit only.</p></div></body></html>"""
+    stamp=datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    hp=f"/tmp/vulnguard-whitelabel-{stamp}.html"; pathlib.Path(hp).write_text(html_doc,encoding="utf-8")
+    _,pdf=make_reports(result,f"{company}\n{body}")
+    return f"🏷️ White-Label Report tayyar — {company}\nScore: {result['score']}/100, Issues: {len(result['issues'])}\nHTML + PDF download kar lo.",hp,pdf
+CHALLENGES={
+ "1. Missing Headers Fix":"Neeche insecure Nginx config hai. Saare missing security headers add karke submit karo:\nserver { listen 80; server_name example.com; }",
+ "2. Secret Leak Fix":"Code fix karo taake API key hardcode na ho:\nAPI_KEY = 'sk-live-1234567890abcdef'  # TODO remove",
+ "3. Cookie Fix":"Cookie secure karo (Secure, HttpOnly, SameSite):\nSet-Cookie: session=abc123; Path=/",
+ "4. CSP Fix":"Weak CSP ko strong banao (unsafe-inline/eval hatao):\nContent-Security-Policy: default-src * 'unsafe-inline' 'unsafe-eval'",
+}
+def challenge_prompt(name): return CHALLENGES.get(name,"")
+def grade_challenge(name, answer):
+    a=(answer or "").lower(); checks=[]
+    if name.startswith("1"): checks=[("hsts","strict-transport-security" in a),("csp","content-security-policy" in a),("x-frame","x-frame-options" in a),("nosniff","x-content-type-options" in a)]
+    elif name.startswith("2"): checks=[("env var","environ" in a or "getenv" in a or "process.env" in a),("no hardcoded key","sk-live" not in a)]
+    elif name.startswith("3"): checks=[("Secure","secure" in a),("HttpOnly","httponly" in a),("SameSite","samesite" in a)]
+    else: checks=[("no unsafe-inline","unsafe-inline" not in a),("no unsafe-eval","unsafe-eval" not in a),("self","'self'" in a),("object-src none","object-src" in a)]
+    passed=[c for c,ok in checks if ok]; failed=[c for c,ok in checks if not ok]
+    score=int(100*len(passed)/max(len(checks),1))
+    badge="🏆 Gold" if score==100 else "🥈 Silver" if score>=60 else "🥉 Try again"
+    return f"🎮 Challenge: {name}\nScore: {score}/100 {badge}\n✅ Pass: {', '.join(passed) or '—'}\n❌ Missing: {', '.join(failed) or '—'}"
+
+# --- DB history / Webhook+Bot alerts / Checklist / Mobile (v4 additions) ---
+import sqlite3 as _sqlite
+DB_PATH=os.environ.get("VULNGUARD_DB","/tmp/vulnguard.db")
+def _db():
+    conn=_sqlite.connect(DB_PATH)
+    conn.execute("CREATE TABLE IF NOT EXISTS scans(id INTEGER PRIMARY KEY,url TEXT,score INTEGER,issues INTEGER,ts TEXT)")
+    conn.execute("CREATE TABLE IF NOT EXISTS monitors(id INTEGER PRIMARY KEY,url TEXT,webhook TEXT,last_score INTEGER,ts TEXT)")
+    return conn
+def save_scan_history(url,score,issues):
+    conn=_db(); conn.execute("INSERT INTO scans(url,score,issues,ts) VALUES(?,?,?,?)",(url,int(score),int(issues),datetime.now(timezone.utc).isoformat())); conn.commit(); conn.close()
+def scan_history(url=""):
+    conn=_db()
+    rows=conn.execute("SELECT url,score,issues,ts FROM scans WHERE url LIKE ? ORDER BY id DESC LIMIT 20",("%"+(url or "")+"%",)).fetchall(); conn.close()
+    if not rows: return "🗄️ History khaali hai — pehle scan chalao (history auto-save hoti hai)."
+    trend=""
+    if len(rows)>=2: trend=f"\nTrend: {rows[1][1]} → {rows[0][1]} ({rows[0][1]-rows[1][1]:+d})"
+    return "🗄️ Scan History (SQLite)\n"+"="*35+"\n" + "\n".join(f"{r[3][:19]}  {r[0]}  score {r[1]}/100  issues {r[2]}" for r in rows) + trend
+def send_webhook(webhook_url, message):
+    """Generic webhook (Slack/Discord/custom). URL user apna deta hai; secret chat mein mat bhejo."""
+    if not webhook_url or not webhook_url.startswith("https://"): return "Error: webhook https:// URL chahiye."
+    try:
+        r=requests.post(webhook_url,json={"text":message,"content":message},timeout=10)
+        return f"📨 Webhook bheja gaya — HTTP {r.status_code}"
+    except Exception as e: return f"Error: webhook fail: {e}"
+def telegram_alert(bot_token_env="TELEGRAM_BOT_TOKEN", chat_id="", message=""):
+    token=os.environ.get(bot_token_env,"")
+    if not token: return f"ℹ️ {bot_token_env} env/Secret set nahi — bot alert skip (token code/chat mein kabhi mat likho)."
+    if not chat_id: return "Error: Telegram chat_id chahiye."
+    try:
+        r=requests.post(f"https://api.telegram.org/bot{token}/sendMessage",json={"chat_id":chat_id,"text":message},timeout=10)
+        return f"🤖 Telegram alert — HTTP {r.status_code}"
+    except Exception as e: return f"Error: Telegram fail: {e}"
+def monitor_once(url, webhook_url="", telegram_chat_id=""):
+    """Ek monitoring check: scan + DB save + score gira to webhook/bot alert."""
+    try:
+        result=analyse(fetch_public_url(url))
+    except Exception as e: return f"Error: {e}"
+    conn=_db(); prev=conn.execute("SELECT last_score FROM monitors WHERE url=?",(result["target"],)).fetchone()
+    save_scan_history(result["target"],result["score"],len(result["issues"]))
+    conn.execute("INSERT INTO monitors(url,webhook,last_score,ts) VALUES(?,?,?,?)",(result["target"],webhook_url,result["score"],datetime.now(timezone.utc).isoformat())); conn.commit(); conn.close()
+    msg=f"🛡️ VulnGuard Monitor: {result['target']} score {result['score']}/100, issues {len(result['issues'])}"
+    alerts=[]
+    if prev and result["score"]<prev[0]:
+        msg+=f" ⚠️ Score gira: {prev[0]} → {result['score']} (header/config drift?)"
+        if webhook_url: alerts.append(send_webhook(webhook_url,msg))
+        if telegram_chat_id: alerts.append(telegram_alert(chat_id=telegram_chat_id,message=msg))
+    return msg + ("\n" + "\n".join(alerts) if alerts else "\nAlert nahi bheja (score gira nahi ya webhook set nahi).")
+CHECKLISTS={
+ "SBP / Fintech (Pakistan)":["TLS 1.2+ only, valid certificate, HSTS","PCI-DSS: card data store mat karo, tokenised gateway","MFA admin + customer sensitive actions par","Audit logs + incident response plan","VAPT / security audit schedule","Data encryption at rest + in transit","Access control least-privilege, quarterly review"],
+ "E-commerce":["HTTPS everywhere + HSTS/CSP headers","Payment gateway PCI compliant, no card storage","Admin panel MFA + IP restriction","Regular backups + restore test","Dependency/plugin updates schedule","Rate limiting login/checkout par"],
+ "Startup SaaS":["Security headers (CSP/HSTS/X-Frame)","Secrets env/secret manager mein, repo mein nahi","Dependency CVE scan CI mein","Backups + monitoring alerts (webhook)","Privacy policy + cookie consent","Incident playbook ready"],
+}
+def checklist(mode="Startup SaaS", done_text=""):
+    items=CHECKLISTS.get(mode,CHECKLISTS["Startup SaaS"])
+    done={x.strip().lower() for x in (done_text or "").splitlines() if x.strip()}
+    lines=[]; ok=0
+    for i,it in enumerate(items,1):
+        hit=any(d in it.lower() or it.lower() in d for d in done)
+        ok+=hit; lines.append(f"{'✅' if hit else '⬜'} {i}. {it}")
+    pct=int(100*ok/len(items))
+    return f"📋 {mode} Checklist — {ok}/{len(items)} ({pct}%)\n"+"="*35+"\n"+"\n".join(lines)+"\n\nJo ho gaya hai wo lines likh kar dobara chalao, progress barhega."
+def mobile_summary(url):
+    """Mobile-friendly short report (WhatsApp/Telegram par bhejne layak)."""
+    try: result=analyse(fetch_public_url(url))
+    except Exception as e: return f"Error: {e}"
+    top=result["issues"][:3]
+    return (f"📱 VulnGuard\n{result['target']}\nScore: {result['score']}/100 · Issues: {len(result['issues'])}\n"+
+      ("\n".join(f"• {i['title']}" for i in top) if top else "✅ Major issue nahi")+
+      "\nFull report Gradio/PDF mein milegi.")
+
 def launch() -> None:
     import gradio as gr
     with gr.Blocks(title="VulnGuard AI") as demo:
@@ -920,6 +1092,40 @@ def launch() -> None:
         with gr.Tab("Multi-Agent AI"):
             ma_url=gr.Textbox(label="Website URL",placeholder="example.com"); ma_lang=gr.Dropdown(["Roman Urdu","English"],value="Roman Urdu",label="Language"); ma_out=gr.Textbox(label="Multi-Agent Report",lines=24)
             gr.Button("Run Agents").click(multi_agent_report,inputs=[ma_url,ma_lang],outputs=ma_out)
+
+        with gr.Tab("JWT + OAuth"):
+            jwt_in=gr.Textbox(label="Sample JWT (real production token mat dalo)",lines=4); jwt_out=gr.Textbox(label="JWT Result",lines=14)
+            gr.Button("Analyze JWT").click(jwt_analyzer,inputs=jwt_in,outputs=jwt_out)
+            oauth_in=gr.Textbox(label="OAuth config / redirect URIs / scopes paste karo",lines=6); oauth_out=gr.Textbox(label="OAuth Result",lines=12)
+            gr.Button("Review OAuth").click(oauth_reviewer,inputs=oauth_in,outputs=oauth_out)
+        with gr.Tab("WAF Generator"):
+            waf_in=gr.Textbox(label="Findings likho (maslan: missing X-Frame-Options, XSS, SQLi, Server disclosure)",lines=5)
+            waf_platform=gr.Dropdown(["Cloudflare","AWS WAF","ModSecurity"],value="Cloudflare",label="Platform"); waf_out=gr.Textbox(label="WAF Rules",lines=16)
+            gr.Button("Generate WAF Rules").click(waf_generator,inputs=[waf_in,waf_platform],outputs=waf_out)
+        with gr.Tab("White-Label Report"):
+            wl_url=gr.Textbox(label="Website URL",placeholder="example.com"); wl_company=gr.Textbox(label="Company Name",value="Your Company")
+            wl_color=gr.Textbox(label="Brand Color (hex)",value="#0b5cad"); wl_lang=gr.Dropdown(["Roman Urdu","English"],value="Roman Urdu",label="Language")
+            wl_logo=gr.Image(label="Company Logo (optional)",type="filepath"); wl_out=gr.Textbox(label="Status",lines=5)
+            wl_html=gr.File(label="Download HTML Report"); wl_pdf=gr.File(label="Download PDF Report")
+            gr.Button("Generate Branded Report").click(white_label_report,inputs=[wl_url,wl_company,wl_color,wl_lang,wl_logo],outputs=[wl_out,wl_html,wl_pdf])
+        with gr.Tab("Fix-It Challenges"):
+            ch_name=gr.Dropdown(list(CHALLENGES),value=list(CHALLENGES)[0],label="Challenge"); ch_prompt=gr.Textbox(label="Task",lines=5,value=challenge_prompt(list(CHALLENGES)[0]))
+            ch_name.change(challenge_prompt,inputs=ch_name,outputs=ch_prompt)
+            ch_ans=gr.Textbox(label="Apna fix likho",lines=8); ch_out=gr.Textbox(label="Grade",lines=8)
+            gr.Button("Submit Fix").click(grade_challenge,inputs=[ch_name,ch_ans],outputs=ch_out)
+
+        with gr.Tab("Monitor + Alerts"):
+            mon_url=gr.Textbox(label="Monitor URL",placeholder="example.com"); mon_hook=gr.Textbox(label="Webhook URL (Slack/Discord, optional)",type="password")
+            mon_chat=gr.Textbox(label="Telegram Chat ID (optional; bot token Secret TELEGRAM_BOT_TOKEN mein)"); mon_out=gr.Textbox(label="Monitor Result",lines=10)
+            gr.Button("Run Monitor Check").click(monitor_once,inputs=[mon_url,mon_hook,mon_chat],outputs=mon_out)
+            hist_url=gr.Textbox(label="History filter (URL ka hissa)"); hist_out=gr.Textbox(label="History",lines=12)
+            gr.Button("Show History").click(scan_history,inputs=hist_url,outputs=hist_out)
+            mob_url=gr.Textbox(label="Mobile Summary URL",placeholder="example.com"); mob_out=gr.Textbox(label="Mobile Report",lines=10)
+            gr.Button("Mobile Summary").click(mobile_summary,inputs=mob_url,outputs=mob_out)
+        with gr.Tab("Checklist"):
+            ck_mode=gr.Dropdown(list(CHECKLISTS),value="Startup SaaS",label="Mode"); ck_done=gr.Textbox(label="Jo items ho gaye, ek line mein ek likho",lines=6)
+            ck_out=gr.Textbox(label="Checklist",lines=14)
+            gr.Button("Show Checklist").click(checklist,inputs=[ck_mode,ck_done],outputs=ck_out)
     demo.launch(share=True)
 
 def main() -> None:
@@ -930,6 +1136,10 @@ def main() -> None:
     parser.add_argument("--json",action="store_true",help="URL scan ka JSON output")
     parser.add_argument("--graphql"); parser.add_argument("--sbom-file"); parser.add_argument("--multi-agent")
     parser.add_argument("--csp"); parser.add_argument("--simulate-url"); parser.add_argument("--incident")
+    parser.add_argument("--jwt"); parser.add_argument("--oauth-file"); parser.add_argument("--waf",help="findings text"); parser.add_argument("--waf-platform",default="Cloudflare")
+    parser.add_argument("--white-label",help="URL"); parser.add_argument("--company",default="Your Company")
+    parser.add_argument("--monitor"); parser.add_argument("--webhook",default=""); parser.add_argument("--telegram-chat",default="")
+    parser.add_argument("--history",nargs="?",const=""); parser.add_argument("--checklist",choices=list(CHECKLISTS)); parser.add_argument("--mobile")
     args=parser.parse_args()
     if args.url:
         if args.json:
@@ -939,6 +1149,14 @@ def main() -> None:
     elif args.multi_agent: print(multi_agent_report(args.multi_agent,args.language))
     elif args.sbom_file: print(generate_sbom(pathlib.Path(args.sbom_file).read_text(errors="ignore"))[0])
     elif args.csp and args.simulate_url: print(csp_simulator(args.csp,args.simulate_url))
+    elif args.jwt: print(jwt_analyzer(args.jwt))
+    elif args.oauth_file: print(oauth_reviewer(pathlib.Path(args.oauth_file).read_text(errors="ignore")))
+    elif args.waf: print(waf_generator(args.waf,args.waf_platform))
+    elif args.white_label: print(white_label_report(args.white_label,args.company,language=args.language)[0])
+    elif args.monitor: print(monitor_once(args.monitor,args.webhook,args.telegram_chat))
+    elif args.history is not None: print(scan_history(args.history))
+    elif args.checklist: print(checklist(args.checklist))
+    elif args.mobile: print(mobile_summary(args.mobile))
     elif args.incident: print(incident_playbook(args.incident))
     elif args.batch: print(batch_scan(args.batch.replace(",", "\n"),args.language))
     elif args.code_file: print(scan_code(pathlib.Path(args.code_file).read_text(errors="ignore")))
