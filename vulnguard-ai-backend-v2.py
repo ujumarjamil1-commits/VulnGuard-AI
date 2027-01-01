@@ -374,32 +374,328 @@ def add_compliance(issues):
     return issues
 
 
-def ssl_audit(url: str) -> dict[str, Any]:
+# ---------------------------------------------------------------------------
+# Grade cards: SecurityHeaders-style + SSL Labs-style + Sucuri SiteCheck-style
+# (VulnGuard's own grading; not affiliated with those services)
+# ---------------------------------------------------------------------------
+
+def grade_from_score(score: float) -> str:
+    """A+..F grade, SecurityHeaders/SSL Labs style thresholds."""
+    for cut, grade in ((95, "A+"), (85, "A"), (70, "B"), (55, "C"), (40, "D"), (25, "E")):
+        if score >= cut:
+            return grade
+    return "F"
+
+
+def header_audit(headers: dict[str, str]) -> dict[str, Any]:
+    """Header-by-header table + grade, like SecurityHeaders.com."""
+    ci = {k.lower(): v for k, v in (headers or {}).items()}
+    rows, warnings = [], []
+    for header in SECURITY_HEADERS:
+        value = ci.get(header.lower())
+        warn = ""
+        if value:
+            low = value.lower()
+            if header == "Strict-Transport-Security":
+                m = re.search(r"max-age\s*=\s*(\d+)", low)
+                if not m or int(m.group(1)) < 31536000:
+                    warn = "max-age 31536000 (1 saal) se kam hai"
+                elif "includesubdomains" not in low:
+                    warn = "includeSubDomains missing hai"
+                elif "preload" not in low:
+                    warn = "preload missing hai (optional, magar A+ ke liye chahiye)"
+            elif header == "Content-Security-Policy":
+                csp_warns = csp_analysis(value)
+                warn = "; ".join(csp_warns)
+            elif header == "X-Frame-Options" and low.strip() not in {"deny", "sameorigin"}:
+                warn = "Value DENY ya SAMEORIGIN hona chahiye"
+            elif header == "X-Content-Type-Options" and low.strip() != "nosniff":
+                warn = "Value sirf nosniff hona chahiye"
+            elif header == "Referrer-Policy" and low.strip() in {"unsafe-url", "no-referrer-when-downgrade"}:
+                warn = "Ye policy zyada URL information leak karti hai"
+            elif header == "Permissions-Policy" and "=" not in value:
+                warn = "Policy khaali lagti hai, features band karo maslan camera=()"
+        if warn:
+            warnings.append(f"{header}: {warn}")
+        rows.append({
+            "header": header,
+            "status": "present" if value else "missing",
+            "value": (value[:160] if value else ""),
+            "warning": warn,
+        })
+    missing = [r["header"] for r in rows if r["status"] == "missing"]
+    header_score = max(0, 100 - 15 * len(missing) - 6 * len(warnings))
+    modern = {}
+    for extra in ("Cross-Origin-Opener-Policy", "Cross-Origin-Embedder-Policy",
+                  "Cross-Origin-Resource-Policy", "Cache-Control"):
+        modern[extra] = ci.get(extra.lower(), "")[:120]
+    informational = {k: ci[k][:120] for k in
+                     ("server", "x-powered-by", "x-aspnet-version", "via", "x-generator")
+                     if ci.get(k)}
+    return {
+        "grade": grade_from_score(header_score),
+        "score": header_score,
+        "present": [r["header"] for r in rows if r["status"] == "present"],
+        "missing": missing,
+        "warnings": warnings,
+        "table": rows,
+        "modern_headers": modern,
+        "informational_headers": informational,
+    }
+
+
+def cipher_assessment(cipher_name: str | None, tls_version: str | None = None) -> dict[str, Any]:
+    name = (cipher_name or "").upper()
+    weak_tokens = ("RC4", "DES", "3DES", "EXPORT", "NULL", "MD5", "ANON", "ADH", "AECDH")
+    weak = any(t in name for t in weak_tokens)
+    # TLS 1.3 suites are always forward-secret; TLS1.2 needs ECDHE/DHE.
+    forward_secret = bool(name) and (
+        (tls_version or "") == "TLSv1.3" or "ECDHE" in name or name.startswith("DHE")
+        or "-DHE-" in name or "_DHE_" in name)
+    return {"cipher": cipher_name, "weak": weak, "forward_secrecy": forward_secret}
+
+
+def tls_grade(tls: dict[str, Any]) -> str:
+    """SSL Labs-style A+..F from the ssl_audit evidence."""
+    if not tls or not tls.get("enabled"):
+        return "F"
+    if tls.get("valid") is False and not tls.get("tls_version"):
+        return "F"
+    score = 100
+    protocols = tls.get("protocols") or {}
+    if protocols.get("TLSv1.0"):
+        score -= 25
+    if protocols.get("TLSv1.1"):
+        score -= 20
+    if protocols and not protocols.get("TLSv1.3"):
+        score -= 10
+    if (tls.get("tls_version") or "") in {"TLSv1", "TLSv1.1", "SSLv3"}:
+        score -= 30
+    assess = tls.get("cipher_assessment") or cipher_assessment(tls.get("cipher"), tls.get("tls_version"))
+    if assess.get("weak"):
+        score -= 35
+    if tls.get("cipher") and not assess.get("forward_secrecy"):
+        score -= 15
+    days = tls.get("days_remaining")
+    if days is not None and days < 0:
+        score -= 60
+    elif days is not None and days < 30:
+        score -= 15
+    if tls.get("self_signed"):
+        score -= 40
+    if tls.get("hostname_match") is False:
+        score -= 40
+    return grade_from_score(max(0, score))
+
+
+def _hostname_matches(host: str, sans: list[str]) -> bool | None:
+    if not sans:
+        return None
+    host = host.lower()
+    for san in sans:
+        san = san.lower()
+        if san == host:
+            return True
+        if san.startswith("*.") and host.endswith(san[1:]) and host.count(".") == san.count("."):
+            return True
+    return False
+
+
+def _tls_protocol_probe(host: str, port: int) -> dict[str, bool]:
+    """Try each TLS version separately (SSL Labs-style protocol support)."""
+    versions = [("TLSv1.0", ssl.TLSVersion.TLSv1), ("TLSv1.1", ssl.TLSVersion.TLSv1_1),
+                ("TLSv1.2", ssl.TLSVersion.TLSv1_2), ("TLSv1.3", ssl.TLSVersion.TLSv1_3)]
+    out: dict[str, bool] = {}
+    for name, ver in versions:
+        try:
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+            ctx.minimum_version = ver
+            ctx.maximum_version = ver
+            try:
+                ctx.set_ciphers("DEFAULT@SECLEVEL=0")
+            except Exception:
+                pass
+            with socket.create_connection((host, port), timeout=6) as sock:
+                with ctx.wrap_socket(sock, server_hostname=host):
+                    out[name] = True
+        except Exception:
+            out[name] = False
+    return out
+
+
+def http_redirect_audit(final_url: str) -> dict[str, Any]:
+    """SSL Labs-style: does plain HTTP redirect to HTTPS?"""
+    parsed = urlparse(final_url)
+    if parsed.scheme != "https" or not parsed.hostname:
+        return {"checked": False, "redirects_to_https": False}
+    http_url = f"http://{parsed.netloc}{parsed.path or '/'}"
+    try:
+        assert_public_host(parsed.hostname)
+        r = requests.get(http_url, timeout=8, allow_redirects=False,
+                         headers={"User-Agent": USER_AGENT})
+        location = r.headers.get("Location", "")
+        ok = r.status_code in {301, 302, 303, 307, 308} and location.lower().startswith("https://")
+        return {"checked": True, "status_code": r.status_code,
+                "location": location[:200], "redirects_to_https": ok}
+    except Exception as exc:
+        return {"checked": False, "error": type(exc).__name__, "redirects_to_https": False}
+
+
+_WAF_SIGNATURES = [
+    ("Cloudflare", ("cf-ray", "cf-cache-status"), ("cloudflare",)),
+    ("Sucuri", ("x-sucuri-id", "x-sucuri-cache"), ("sucuri",)),
+    ("Akamai", ("x-akamai-transformed",), ("akamai",)),
+    ("Imperva/Incapsula", ("x-iinfo",), ("incapsula", "imperva")),
+    ("AWS CloudFront", ("x-amz-cf-id",), ("cloudfront",)),
+    ("Fastly", ("x-served-by", "x-cache-hits"), ("fastly",)),
+    ("Wordfence", (), ("wordfence",)),
+]
+
+
+def _version_tuple(text: str) -> tuple[int, ...]:
+    return tuple(int(p) for p in re.findall(r"\d+", text or "")[:3])
+
+
+def sitecheck_audit(html: str, headers: dict[str, str], final_url: str,
+                    status_code: int) -> dict[str, Any]:
+    """Sucuri SiteCheck-style passive malware/outdated-software heuristics.
+
+    Honest limit: no blocklist API key, so blacklist status is NOT checked;
+    this only flags suspicious indicators visible in the public page.
+    """
+    html = html or ""
+    low = html.lower()
+    ci = {k.lower(): v for k, v in (headers or {}).items()}
+    findings: list[dict[str, str]] = []
+
+    def add(severity: str, title: str, detail: str) -> None:
+        findings.append({"severity": severity, "title": title, "detail": detail})
+
+    suspicious = [
+        (r"eval\s*\(\s*atob\s*\(", "eval(atob(...)) obfuscated script",
+         "Encoded code chala raha hai, malware injection ki aam nishani hai."),
+        (r"document\.write\s*\(\s*unescape\s*\(", "document.write(unescape(...)) script",
+         "Purana obfuscation pattern, injected spam/malware mein milta hai."),
+        (r"(coinhive|cryptoloot|minero|coinimp|webminepool)", "Crypto-miner script ka ishara",
+         "Visitor ke CPU par mining ho sakti hai."),
+        (r"<iframe[^>]*(display\s*:\s*none|width\s*=\s*[\"']?0|height\s*=\s*[\"']?0)",
+         "Hidden iframe", "Chhupa iframe aksar malicious redirect/ads ke liye hota hai."),
+        (r"<meta[^>]+http-equiv\s*=\s*[\"']refresh[\"'][^>]+url\s*=\s*https?://(?![^\"'>]*"
+         + re.escape(urlparse(final_url).hostname or "___") + r")",
+         "Meta-refresh redirect doosri site par", "Doorway/spam redirect ki nishani ho sakti hai."),
+    ]
+    for pattern, title, detail in suspicious:
+        if re.search(pattern, low):
+            add("high", title, detail)
+    if len(re.findall(r"_0x[0-9a-f]{4,}", low)) >= 20:
+        add("medium", "Bohat zyada obfuscated JavaScript (_0x variables)",
+            "Code jaan-boojh kar chhupaya gaya lagta hai, manual review karo.")
+    if re.search(r"[A-Za-z0-9+/=]{2000,}", html):
+        add("medium", "Bohat lambi base64 blob page mein hai",
+            "Encoded payload ho sakta hai, source check karo.")
+    spam_hits = sum(low.count(w) for w in ("viagra", "cialis", "casino bonus", "payday loan"))
+    if spam_hits >= 3:
+        add("medium", "Spam keywords page mein mile (pharma/casino)",
+            "SEO spam injection ki nishani ho sakti hai.")
+
+    # Outdated software (SiteCheck-style), version numbers only.
+    outdated = []
+    m = re.search(r"jquery[-/. ]?(\d+\.\d+\.\d+)", low)
+    if m and _version_tuple(m.group(1)) < (3, 5, 0):
+        outdated.append(f"jQuery {m.group(1)} purana hai (3.5.0 se pehle known XSS issues thay)")
+    m = re.search(r"angular(?:js)?[-/. ]?(1\.\d+\.\d+)", low)
+    if m:
+        outdated.append(f"AngularJS {m.group(1)} end-of-life hai")
+    m = re.search(r"bootstrap[-/. ]?([0-3]\.\d+\.\d+)", low)
+    if m:
+        outdated.append(f"Bootstrap {m.group(1)} purana hai")
+    gen = re.search(r"wordpress\s*(\d+\.\d+(?:\.\d+)?)", low)
+    if gen and _version_tuple(gen.group(1)) < (6, 0):
+        outdated.append(f"WordPress {gen.group(1)} bohat purana lagta hai, update karo")
+    php = re.search(r"php/(\d+\.\d+)", ci.get("x-powered-by", "").lower())
+    if php and _version_tuple(php.group(1)) < (8, 2):
+        outdated.append(f"PHP {php.group(1)} end-of-life hai, supported version par jao")
+    for item in outdated:
+        add("medium", "Outdated software", item)
+
+    waf = []
+    server_low = (ci.get("server", "") + " " + ci.get("via", "")).lower()
+    for name, header_names, server_needles in _WAF_SIGNATURES:
+        if any(h in ci for h in header_names) or any(n in server_low for n in server_needles):
+            waf.append(name)
+    if status_code >= 500:
+        add("medium", f"Website error: HTTP {status_code}", "Server error page public hai, logs check karo.")
+
+    high = [f for f in findings if f["severity"] == "high"]
+    if high:
+        status = "🔴 Suspicious indicators mile"
+    elif findings:
+        status = "🟡 Warnings mile"
+    else:
+        status = "🟢 No malware indicators (heuristic)"
+    return {
+        "status": status,
+        "findings": findings,
+        "outdated_software": outdated,
+        "waf_cdn_detected": waf,
+        "blacklist": "Not checked (blocklist API key nahi) — heuristic scan hai, guarantee nahi",
+        "tech_fingerprint": detect_tech(html, ""),
+    }
+
+
+def ssl_audit(url: str, probe: bool = False) -> dict[str, Any]:
     parsed=urlparse(url)
     if parsed.scheme!="https" or not parsed.hostname:
-        return {"enabled":False,"issues":["HTTPS nahi hai"]}
+        return {"enabled":False,"valid":False,"grade":"F","issues":["HTTPS nahi hai"]}
     host=parsed.hostname; port=parsed.port or 443
     try:
         assert_public_host(host)
     except Exception as exc:
-        return {"enabled":True,"valid":False,"issues":[str(exc)]}
+        return {"enabled":True,"valid":False,"grade":"F","issues":[str(exc)]}
     ctx=ssl.create_default_context()
     try:
         with socket.create_connection((host,port),timeout=10) as sock:
             with ctx.wrap_socket(sock,server_hostname=host) as tls:
                 cert=tls.getpeercert(); version=tls.version(); cipher=tls.cipher()
     except Exception as exc:
-        return {"enabled":True,"valid":False,"issues":[f"TLS connection/certificate error: {type(exc).__name__}"]}
-    expiry=None; days=None
-    try:
-        expiry_dt=datetime.strptime(cert.get("notAfter",""),"%b %d %H:%M:%S %Y %Z").replace(tzinfo=timezone.utc)
-        expiry=expiry_dt.isoformat(); days=(expiry_dt-datetime.now(timezone.utc)).days
-    except Exception: pass
+        return {"enabled":True,"valid":False,"grade":"F","issues":[f"TLS connection/certificate error: {type(exc).__name__}"]}
+    def _parse_date(value):
+        try:
+            return datetime.strptime(value,"%b %d %H:%M:%S %Y %Z").replace(tzinfo=timezone.utc)
+        except Exception:
+            return None
+    expiry_dt=_parse_date(cert.get("notAfter","")); start_dt=_parse_date(cert.get("notBefore",""))
+    expiry=expiry_dt.isoformat() if expiry_dt else None
+    days=(expiry_dt-datetime.now(timezone.utc)).days if expiry_dt else None
+    issuer=dict(x[0] for x in cert.get("issuer",[])); subject=dict(x[0] for x in cert.get("subject",[]))
+    sans=[v for k,v in cert.get("subjectAltName",[]) if k=="DNS"]
+    self_signed=bool(issuer and subject and issuer==subject)
+    hostname_match=_hostname_matches(host,sans)
+    cipher_name=cipher[0] if cipher else None
+    assess=cipher_assessment(cipher_name,version)
+    protocols=_tls_protocol_probe(host,port) if probe else {}
     issues=[]
     if version in {"TLSv1","TLSv1.1","SSLv3"}: issues.append(f"Purana TLS version: {version}")
+    if protocols.get("TLSv1.0"): issues.append("TLS 1.0 abhi bhi enabled hai (band karo)")
+    if protocols.get("TLSv1.1"): issues.append("TLS 1.1 abhi bhi enabled hai (band karo)")
+    if protocols and not protocols.get("TLSv1.3"): issues.append("TLS 1.3 support nahi mila")
+    if assess["weak"]: issues.append(f"Weak cipher: {cipher_name}")
+    if cipher_name and not assess["forward_secrecy"]: issues.append("Forward secrecy nahi hai (ECDHE/DHE cipher use karo)")
+    if self_signed: issues.append("Self-signed certificate hai")
+    if hostname_match is False: issues.append("Certificate hostname se match nahi karta")
     if days is not None and days<0: issues.append("SSL certificate expire ho chuka hai")
     elif days is not None and days<30: issues.append(f"SSL certificate {days} din mein expire hoga")
-    return {"enabled":True,"valid":not issues,"tls_version":version,"cipher":cipher[0] if cipher else None,"certificate_expiry":expiry,"days_remaining":days,"issuer":dict(x[0] for x in cert.get("issuer",[])),"issues":issues}
+    result={"enabled":True,"valid":days is None or days>=0,"tls_version":version,
+            "cipher":cipher_name,"cipher_bits":cipher[2] if cipher and len(cipher)>2 else None,
+            "cipher_assessment":assess,"protocols":protocols,
+            "certificate_expiry":expiry,"certificate_not_before":start_dt.isoformat() if start_dt else None,
+            "days_remaining":days,"issuer":issuer,"subject":subject,"san":sans[:20],
+            "serial_number":cert.get("serialNumber"),"self_signed":self_signed,
+            "hostname_match":hostname_match,"issues":issues}
+    result["grade"]=tls_grade(result)
+    return result
 
 def fix_snippets(result):
     missing=[i["title"].replace(" MISSING","") for i in result["issues"] if i["title"].endswith(" MISSING")]
@@ -526,21 +822,35 @@ def analyse(data: ScanData, deep: bool = True) -> dict[str, Any]:
         count=int(signals.get(key,0) or 0)
         if count:
             score-=penalty; issues.append({"title":f"{title}: {count}","risk":risk,"fix":fix})
-    dns_audit={}; wk_audit={}
+    header_card=header_audit(data.headers)
+    sitecheck=sitecheck_audit(data.html,data.headers,data.final_url,data.status_code)
+    site_penalty=0
+    for finding in sitecheck["findings"]:
+        penalty=10 if finding["severity"]=="high" else 5
+        site_penalty+=penalty
+        issues.append({"title":f"SiteCheck: {finding['title']}","risk":finding["detail"],
+                       "fix":"Site files/plugins scan karo, infected/outdated cheez update ya remove karo, phir dobara scan karo."})
+    score-=min(site_penalty,25)
+    dns_audit={}; wk_audit={}; redirect_audit={}
     if deep:
         host=urlparse(data.final_url).hostname or ""
         if host:
             dns_audit=dns_email_audit(host)
             for msg in dns_audit.get("issues",[]):
                 score-=3; issues.append({"title":f"DNS/Email: {msg}","risk":"Email spoofing/DNS trust risk barh sakta hai.","fix":"SPF, DKIM, DMARC aur DNSSEC sahi configure karo."})
+        redirect_audit=http_redirect_audit(data.final_url)
+        if redirect_audit.get("checked") and not redirect_audit.get("redirects_to_https"):
+            score-=5; issues.append({"title":"HTTP, HTTPS par redirect nahi karta","risk":"User plain HTTP par reh sakta hai, data leak/MITM risk hai.","fix":"HTTP ko 301 redirect se HTTPS par bhejo aur HSTS lagao."})
         wk_audit=wellknown_audit(data.final_url)
         for msg in wk_audit.get("issues",[]):
             score-=2; issues.append({"title":f"Well-known: {msg}","risk":"Security contact/sensitive path disclosure issue hai.","fix":"security.txt add karo; robots.txt mein sensitive paths mat likho, access control lagao."})
 
-    tls = ssl_audit(data.final_url)
+    tls = ssl_audit(data.final_url, probe=deep)
+    tls_penalty = 0
     for msg in tls.get("issues", []):
-        score -= 10
+        tls_penalty += 10
         issues.append({"title": f"SSL/TLS: {msg}", "risk": "Certificate/TLS kamzori se connection trust aur privacy risk barhta hai.", "fix": "Valid certificate renew karo, TLS 1.2+ enable karo aur purane TLS band karo."})
+    score -= min(tls_penalty, 25)
     score = max(0, min(100, score))
     level = "🟢 Low Risk" if score >= 80 else "🟡 Medium Risk" if score >= 50 else "🔴 High Risk"
     result_for_csp={"html_signals":signals}
@@ -552,6 +862,12 @@ def analyse(data: ScanData, deep: bool = True) -> dict[str, Any]:
         "target": data.final_url,
         "status_code": data.status_code,
         "score": score,
+        "grade": grade_from_score(score),
+        "grades": {"overall": grade_from_score(score), "headers": header_card["grade"],
+                   "tls": tls.get("grade", tls_grade(tls)), "sitecheck": sitecheck["status"]},
+        "header_audit": header_card,
+        "sitecheck": sitecheck,
+        "http_redirect": redirect_audit,
         "risk_level": level,
         "issues": add_compliance(issues),
         "cookies": cookies,
@@ -565,13 +881,53 @@ def analyse(data: ScanData, deep: bool = True) -> dict[str, Any]:
 
 
 def rule_based_report(result: dict[str, Any], language: str = "Roman Urdu") -> str:
+    grades = result.get("grades") or {}
+    header_card = result.get("header_audit") or {}
+    sitecheck = result.get("sitecheck") or {}
+    tls_card = result.get("ssl_tls") or {}
     lines = [
         "🛡️ VulnGuard AI Report",
         f"Target: {result['target']}",
         f"Status: {result['status_code']}",
         "=" * 35,
+        f"🏆 OVERALL GRADE: {result.get('grade', grade_from_score(result['score']))}    Score: {result['score']}/100    {result['risk_level']}",
+        f"📋 Headers Grade: {grades.get('headers', '-')}  |  🔐 TLS Grade: {grades.get('tls', '-')}  |  🦠 SiteCheck: {grades.get('sitecheck', '-')}",
+        "=" * 35,
         "",
     ]
+    if result["issues"]:
+        lines.append("🔧 FIX NOW (pehle ye):")
+        for i, issue in enumerate(result["issues"][:3], 1):
+            lines.append(f"  {i}. {issue['title']}")
+            lines.append(f"     Fix: {issue['fix']}")
+        lines.append("")
+    if header_card.get("table"):
+        lines.append(f"📋 Security Headers (grade {header_card.get('grade', '-')})")
+        for row in header_card["table"]:
+            mark = "✅" if row["status"] == "present" else "❌"
+            detail = row["warning"] or (row["value"][:80] if row["value"] else "MISSING")
+            lines.append(f"  {mark} {row['header']}: {detail}")
+        for name, value in (header_card.get("informational_headers") or {}).items():
+            lines.append(f"  ℹ️ {name}: {value}")
+        lines.append("")
+    if tls_card.get("enabled"):
+        protos = tls_card.get("protocols") or {}
+        proto_text = "  ".join(f"{'✅' if ok else '❌'} {name}" for name, ok in protos.items()) or "probe nahi hua"
+        assess = tls_card.get("cipher_assessment") or {}
+        lines += [
+            f"🔐 SSL/TLS (grade {tls_card.get('grade', '-')})",
+            f"  Protocols: {proto_text}",
+            f"  Cipher: {tls_card.get('cipher', 'N/A')} ({tls_card.get('cipher_bits', '?')} bits) | Forward secrecy: {'✅' if assess.get('forward_secrecy') else '❌'} | Weak: {'⚠️ haan' if assess.get('weak') else 'nahi'}",
+            f"  Certificate: expiry {tls_card.get('certificate_expiry', 'N/A')} | days {tls_card.get('days_remaining', 'N/A')} | issuer {(tls_card.get('issuer') or {}).get('organizationName', 'N/A')}",
+            "",
+        ]
+    if sitecheck:
+        lines.append(f"🦠 SiteCheck: {sitecheck.get('status', '-')}")
+        lines.append(f"  WAF/CDN: {', '.join(sitecheck.get('waf_cdn_detected') or []) or 'detect nahi hua'}")
+        for finding in sitecheck.get("findings") or []:
+            lines.append(f"  {'🔴' if finding['severity'] == 'high' else '🟡'} {finding['title']}")
+        lines.append(f"  Blacklist: {sitecheck.get('blacklist', '')}")
+        lines.append("")
     if result["issues"]:
         for issue in result["issues"]:
             lines += [f"❌ {issue['title']}", f"   Risk: {issue['risk']}", f"   Fix: {issue['fix']}", f"   Compliance: {issue.get('compliance','')}", ""]
@@ -612,6 +968,10 @@ def _llm_prompt(result: dict[str, Any], language: str = "Roman Urdu") -> str:
         "html_signals": result["html_signals"],
         "detected_issues": result["issues"],
         "ssl_tls": result.get("ssl_tls"),
+        "grade": result.get("grade"),
+        "grades": result.get("grades"),
+        "header_audit": result.get("header_audit"),
+        "sitecheck": result.get("sitecheck"),
         "deterministic_fix_snippets": fix_snippets(result),
     }
     return f"""
@@ -774,7 +1134,7 @@ def batch_scan(urls_text: str, language: str = "Roman Urdu") -> str:
     rows=["📊 Batch Scan Dashboard","="*35]
     for url in urls:
         try:
-            result=analyse(fetch_public_url(url)); rows.append(f"{result['risk_level']} {result['score']}/100 — {result['target']} — issues {len(result['issues'])}")
+            result=analyse(fetch_public_url(url)); rows.append(f"Grade {result.get('grade','-')} · {result['risk_level']} {result['score']}/100 — {result['target']} — issues {len(result['issues'])}")
         except Exception as exc: rows.append(f"⚠️ {url}: {exc}")
     return "\n".join(rows)
 
@@ -1047,7 +1407,7 @@ def mobile_summary(url):
     try: result=analyse(fetch_public_url(url))
     except Exception as e: return f"Error: {e}"
     top=result["issues"][:3]
-    return (f"📱 VulnGuard\n{result['target']}\nScore: {result['score']}/100 · Issues: {len(result['issues'])}\n"+
+    return (f"📱 VulnGuard\n{result['target']}\nGrade: {result.get('grade','-')} · Score: {result['score']}/100 · Issues: {len(result['issues'])}\n"+
       ("\n".join(f"• {i['title']}" for i in top) if top else "✅ Major issue nahi")+
       "\nFull report Gradio/PDF mein milegi.")
 
